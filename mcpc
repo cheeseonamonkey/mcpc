@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """mcpc [MANIFEST] [-o OUT] - compile a manifest folder into one MCP server binary."""
-import argparse, base64, hashlib, json, pathlib, re, shutil, subprocess, sys, tempfile
+import argparse, base64, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 STATIC, SHTOOL, CODE, SHRES, TEMPLATE, SHPROMPT = range(6)
@@ -77,10 +77,12 @@ def compile_(src, tmp):
         else:
             head = J({**CACHE, "contents": [{"uri": uri, "mimeType": mime, "text": ""}]})[:-4]
             add("t_res", J(uri), SHRES, data, head.encode())
-    for p in files(src / "resources"):
+    resources_dir = src / "resources"
+    for p in sorted(p for p in resources_dir.rglob("*") if p.is_file() and not any(part.startswith(".") for part in p.relative_to(resources_dir).parts)):
         dyn = p.suffix == ".sh"
-        n = p.stem if dyn else p.name
-        if not NAME.match(n): die(f"{p}: bad name")
+        relative = p.relative_to(resources_dir)
+        n = relative.with_suffix("").as_posix() if dyn else relative.as_posix()
+        if not all(NAME.fullmatch(part) for part in n.split("/")): die(f"{p}: bad resource path")
         resource("res:///" + n, n, MIME.get(pathlib.Path(n).suffix, "text/plain"),
                  SHRES if dyn else STATIC, script(p) if dyn else p.read_bytes())
 
@@ -146,24 +148,43 @@ def emit(tables, tmp):
     (tmp / "data.inc").write_text("\n".join(out) + "\n")
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("manifest", nargs="?", default="manifest")
-    ap.add_argument("-o", default="server", help="output binary")
-    a = ap.parse_args()
-    src, dest = pathlib.Path(a.manifest), pathlib.Path(a.o).resolve()
+    ap = argparse.ArgumentParser(description="Compile a manifest into a small native MCP server.")
+    ap.add_argument("command", nargs="?", choices=("build", "check", "run"), default="build", help="build (default), validate, or build and serve over stdio")
+    ap.add_argument("manifest", nargs="?", default="manifest", help="manifest directory (default: manifest)")
+    ap.add_argument("-o", "--output", default="bin/server", help="output binary (default: bin/server)")
+    # Preserve the original ./mcpc MANIFEST -o OUTPUT interface.
+    args = sys.argv[1:]
+    if args and not args[0].startswith("-") and args[0] not in ("build", "check", "run"):
+        args = ["build", *args]
+    a = ap.parse_args(args)
+    src, dest = pathlib.Path(a.manifest), pathlib.Path(a.output).resolve()
     if not src.is_dir(): die(f"no such folder: {src}")
-    if not dest.parent.is_dir(): die(f"output directory does not exist: {dest.parent}")
-    for tool in ("nasm", "ld"):
+    for tool in (("nasm",) if a.command == "check" else ("nasm", "ld")):
         if not shutil.which(tool): die(f"{tool} not found")
-    with tempfile.TemporaryDirectory() as t:
+    with tempfile.TemporaryDirectory(prefix="mcpc-") as t:
         tmp = pathlib.Path(t)
         tables, summary = compile_(src, tmp)
+        if a.command == "check":
+            print(f"{src}: {summary}")
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
         emit(tables, tmp)
         subprocess.run(["nasm", "-felf64", f"-I{tmp}/", HERE / "core.asm", "-o", tmp / "o"], check=True)
-        new = dest.with_name(dest.name + ".new")
-        subprocess.run(["ld", "-s", "-z", "noseparate-code", tmp / "o", "-o", new], check=True)
-        new.replace(dest)  # atomic: a running server sees it and reloads
-    print(f"{dest.name}: {summary}, {dest.stat().st_size} bytes")
+        fd, name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=dest.parent)
+        os.close(fd)
+        new = pathlib.Path(name)
+        try:
+            subprocess.run(["ld", "-s", "-z", "noseparate-code", tmp / "o", "-o", new], check=True)
+            new.chmod(0o755)
+            new.replace(dest)  # atomic: a running server sees it and reloads
+        finally:
+            new.unlink(missing_ok=True)
+    print(f"{dest}: {summary}, {dest.stat().st_size} bytes", file=sys.stderr if a.command == "run" else sys.stdout, flush=True)
+    if a.command == "run":
+        os.execv(dest, [str(dest)])
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(str(e))

@@ -5,6 +5,10 @@ tmp = pathlib.Path(tempfile.mkdtemp()); m = tmp / "m"; shutil.copytree(here / "m
 (m / "tools/env.sh").write_text('printf "%s|" "$ARG_s" "$ARG_n"; cat')
 (m / "tools/junk.sh").write_text("printf 'a\\377\\001\"\\\\'; exit 3")
 (m / "tools/big.sh").write_text("head -c 200000 /dev/zero | tr '\\0' x")
+(m / "resources/nested").mkdir()
+(m / "resources/nested/message.txt").write_text("nested resource")
+(m / "resources/nested/dynamic.sh").write_text("printf dynamic")
+subprocess.run([here / "mcpc", "check", m], check=True, capture_output=True)
 build = lambda: subprocess.run([here / "mcpc", m, "-o", tmp / "server"], check=True, capture_output=True)
 build()
 p = subprocess.Popen([tmp / "server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
@@ -38,6 +42,8 @@ assert call("tools/call", {"name": "nope"})["code"] == -32602
 assert call("nope/x")["code"] == -32601
 for res in call("resources/list")["resources"]:
     assert call("resources/read", {"uri": res["uri"]})["contents"][0]["text"], res
+assert call("resources/read", {"uri": "res:///nested/message.txt"})["contents"][0]["text"] == "nested resource"
+assert call("resources/read", {"uri": "res:///nested/dynamic"})["contents"][0]["text"] == "dynamic"
 g = call("prompts/get", {"name": "explain", "arguments": {"topic": 'a "b"', "audience": "cats"}})
 assert g["messages"][0]["content"]["text"] == 'Explain a "b" for cats.\n', g
 assert call("prompts/get", {"name": "diff"})["messages"][0]["content"]["text"].startswith("Review this diff")

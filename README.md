@@ -1,48 +1,56 @@
 # mcpc
-Compile a `manifest/` folder into one self-contained MCP (stdio) server.
-x86-64 Linux. Build needs python3, nasm, ld. Runtime: the binary, plus /bin/sh for `.sh` items.
 
-    ./mcpc                 # manifest/ -> ./server
-    ./test.py
-    claude mcp add demo -- "$PWD/server"
+Compile a directory of tools, resources, prompts and skills into a small Linux x86-64 MCP stdio server. The example server is approximately 10 KiB and has no libc dependency.
 
-| Path in `manifest/` | Becomes |
+## Build and try
+
+Install Python 3, NASM and GNU binutils, then:
+
+```sh
+./mcpc check                 # validate manifest
+./mcpc build                 # write bin/server
+./test.py                    # integration tests
+claude mcp add demo -- "$PWD/bin/server"
+```
+
+`./mcpc run` builds and runs the server over stdio; build messages go to stderr. The original `./mcpc MANIFEST -o OUTPUT` syntax remains supported. Output directories are created as needed. Run `./mcpc --help` for options.
+
+## Make a server
+
+Start with the included `manifest/`, or create another:
+
+```sh
+mkdir -p my-server/tools my-server/resources/notes
+printf '%s\n' 'printf "Hello, %s!\\n" "${ARG_name:-world}"' > my-server/tools/hello.sh
+printf '%s\n' '{"description":"Greet a person","inputSchema":{"type":"object","properties":{"name":{"type":"string"}}}}' > my-server/tools/hello.json
+printf '%s\n' 'A resource baked into the executable.' > my-server/resources/notes/about.txt
+./mcpc check my-server
+./mcpc build my-server -o bin/hello-server
+```
+
+For a second build, add a live resource and rebuild:
+
+```sh
+printf '%s\n' 'date -u' > my-server/resources/now.sh
+./mcpc build my-server -o bin/hello-server
+```
+
+| Manifest path | Result |
 |---|---|
-| `tools/NAME.sh` | shell tool |
-| `tools/NAME.asm` | assembly tool (flat, position independent) |
-| `tools/NAME.hex` / `.bin` | raw machine-code tool |
-| `tools/NAME.json` | description, inputSchema |
-| `resources/FILE` | static resource `res:///FILE` |
-| `resources/FILE.sh` | dynamic resource `res:///FILE` |
-| `prompts/NAME.md` | prompt with `{{arg}}` |
-| `prompts/NAME.sh` | dynamic prompt (declare args in `NAME.json`) |
-| `skills/NAME/SKILL.md` + files | skill |
-| `server.json` | name, version |
+| `tools/NAME.sh` | Shell tool; JSON arguments on stdin and `$ARG_name` environment variables |
+| `tools/NAME.asm`, `.hex`, `.bin` | Position-independent x86-64 tool; return status in `eax` |
+| `tools/NAME.json` | Tool description and input schema |
+| `resources/path/FILE` | Embedded resource at `res:///path/FILE` |
+| `resources/path/FILE.sh` | Dynamic text resource at `res:///path/FILE` |
+| `prompts/NAME.md` | Template prompt using `{{argument}}` |
+| `prompts/NAME.sh` and `.json` | Dynamic prompt and argument metadata |
+| `skills/NAME/SKILL.md` and files | Embedded skill and resources |
+| `server.json` | Server name and version |
 
-Arguments reach tools as `$ARG_name` (shell) and as JSON on stdin (all).
-Stdout is the result; nonzero exit marks a tool error. Code tools end with `ret`, status in eax.
+A rebuild atomically replaces the executable. A running server watches for the replacement, restarts and sends list-change notifications. Only one call runs at a time; requests are limited to 64 KiB and output to 1 MiB, with a 30-second child timeout. One experimental subscription is supported.
 
-Hot reload: rerun `./mcpc` while the server runs. It restarts itself in place and sends `list_changed`.
+## Compatibility and trust
 
-Limits: one call at a time, 30 s timeout, 1 MB output, one subscription,
-flat skill frontmatter, shell scripts run in the client's working directory, no sandbox.
+This is an experimental prototype, not a complete or independently certified MCP implementation. It advertises MCP `2025-11-25`; version negotiation, full JSON-RPC validation, cancellation, resource subscriptions and cross-platform support remain unqualified or unimplemented. `server/discover`, `skills/*` and `subscriptions/*` are experimental extensions and require client support. Skills are also exposed as ordinary resources.
 
-## Status and scope
-
-This is an experimental Linux x86-64 prototype, not a complete or independently
-certified MCP implementation. The standard stdio interface and the project's
-experimental `server/discover`, `skills/*`, and `subscriptions/*` extensions
-are distinct: support for those extensions is client-dependent. The runtime
-currently advertises MCP `2025-11-25` on initialization; protocol-version
-negotiation and independent client conformance remain to be verified.
-
-The manifest is executable code: shell and machine-code tools run with the
-server user's privileges. Only compile manifests you trust. Tool execution is
-serial; cancellation, full JSON-RPC validation, cross-platform support, and
-production-hardening require further work. Output and request limits apply.
-The binary does not embed a shell; shell-backed entries require `/bin/sh`.
-
-Builds require Python 3, NASM, and GNU ld. Running `./test.py` exercises the
-compiler, protocol messages, shell and assembly tools, resources, prompts,
-UTF-8 handling, and reload behavior. The checked-in manifest is a small demo;
-copy it to a separate directory and pass that path to `./mcpc` to make a server.
+The generated binary needs Linux x86-64. Shell-backed entries need `/bin/sh`; machine-code entries do not. Manifest scripts and native code run with the server user's privileges. Only compile manifests you trust. See [PAPER.md](PAPER.md) for size measurements and their scope.
