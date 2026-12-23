@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""mcpc [MANIFEST] [-o OUT] - compile a manifest folder into one MCP server binary."""
+import argparse, base64, hashlib, json, pathlib, re, shutil, subprocess, sys, tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+STATIC, SHTOOL, CODE, SHRES, TEMPLATE, SHPROMPT = range(6)
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+J = lambda v: json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+CACHE = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+MIME = {".md": "text/markdown", ".json": "application/json", ".txt": "text/plain"}
+
+def die(msg): sys.exit(f"mcpc: {msg}")
+
+def files(d):
+    return sorted(p for p in d.glob("*") if p.is_file() and not p.name.startswith(".")) if d.is_dir() else []
+
+def meta(path):
+    if not path.is_file(): return {}
+    try: data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeError) as e: die(f"{path}: {e}")
+    if not isinstance(data, dict): die(f"{path}: metadata must be a JSON object")
+    return data
+
+def script(path):
+    b = path.read_bytes()
+    if b"\0" in b or len(b) > 100_000: die(f"{path}: not a script, or over 100 KB")
+    return b + b"\0"
+
+def machine_code(path, tmp):
+    if path.suffix == ".bin":
+        data = path.read_bytes()
+    elif path.suffix == ".hex":
+        try: data = bytes.fromhex(re.sub(r"[#;].*", "", path.read_text()))
+        except ValueError as e: die(f"{path}: {e}")
+    else:
+        src, out = tmp / "t.asm", tmp / "t.bin"
+        src.write_text("bits 64\ndefault rel\n" + path.read_text())
+        if subprocess.run(["nasm", "-fbin", src, "-o", out]).returncode: die(f"{path}: nasm failed")
+        data = out.read_bytes()
+    if not data: die(f"{path}: machine code is empty")
+    return data
+
+def content(uri, mime, data):
+    try: body = {"text": data.decode()}
+    except UnicodeDecodeError: body = {"blob": base64.b64encode(data).decode()}
+    return J({**CACHE, "contents": [{"uri": uri, "mimeType": mime, **body}]})
+
+def frontmatter(path):
+    m = re.match(r"---\n(.*?)\n---", path.read_text(), re.S)
+    fm = dict(re.findall(r"^([\w-]+):[ \t]*(.*?)[ \t]*$", m[1] if m else "", re.M))
+    fm = {k: v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'" else v for k, v in fm.items()}
+    if fm.get("name") != path.parent.name or not fm.get("description"):
+        die(f"{path}: needs frontmatter with description and name matching the folder")
+    return fm
+
+def compile_(src, tmp):
+    tables = {k: {} for k in ("statics", "t_tools", "t_res", "t_prompts", "t_skills")}
+    def add(table, key, kind, a, b=b""):
+        if key in tables[table]: die(f"duplicate {key} in {table[2:]}")
+        tables[table][key] = (kind, a, b)
+
+    tools = []
+    for p in files(src / "tools"):
+        if p.suffix == ".json": continue
+        n, ext = p.stem, p.suffix
+        if not NAME.match(n) or ext not in (".sh", ".asm", ".hex", ".bin"): die(f"{p}: bad tool name or type")
+        add("t_tools", J(n), SHTOOL, script(p)) if ext == ".sh" else add("t_tools", J(n), CODE, machine_code(p, tmp))
+        tool = {"description": n, "inputSchema": {"type": "object"}, **meta(p.with_suffix(".json")), "name": n}
+        if not isinstance(tool["inputSchema"], dict) or tool["inputSchema"].get("type") != "object":
+            die(f"{p}: inputSchema must be an object schema")
+        tools.append(tool)
+
+    resources = []
+    def resource(uri, name, mime, kind, data):
+        resources.append({"uri": uri, "name": name, "mimeType": mime})
+        if kind == STATIC: add("t_res", J(uri), STATIC, content(uri, mime, data).encode())
+        else:
+            head = J({**CACHE, "contents": [{"uri": uri, "mimeType": mime, "text": ""}]})[:-4]
+            add("t_res", J(uri), SHRES, data, head.encode())
+    for p in files(src / "resources"):
+        dyn = p.suffix == ".sh"
+        n = p.stem if dyn else p.name
+        if not NAME.match(n): die(f"{p}: bad name")
+        resource("res:///" + n, n, MIME.get(pathlib.Path(n).suffix, "text/plain"),
+                 SHRES if dyn else STATIC, script(p) if dyn else p.read_bytes())
+
+    prompts = []
+    for p in files(src / "prompts"):
+        if p.suffix == ".json": continue
+        n, ext = p.stem, p.suffix
+        if not NAME.match(n) or ext not in (".md", ".sh"): die(f"{p}: bad prompt name or type")
+        head = J({"resultType": "complete", "messages": [{"role": "user", "content": {"type": "text", "text": ""}}]})[:-5]
+        info = {"name": n, "description": n}
+        if ext == ".md":
+            text = p.read_text()
+            args = dict.fromkeys(re.findall(r"\{\{(\w{1,60})\}\}", text))
+            info = {"name": n, "description": text.split("\n")[0], "arguments": [{"name": a} for a in args]}
+            add("t_prompts", J(n), TEMPLATE, J(text)[1:-1].encode(), head.encode())
+        else: add("t_prompts", J(n), SHPROMPT, script(p), head.encode())
+        prompts.append({**info, **meta(p.with_suffix(".json")), "name": n})
+
+    skills = []
+    for d in sorted((src / "skills").glob("*/")):
+        if not (d / "SKILL.md").is_file(): die(f"{d}: no SKILL.md")
+        if not NAME.match(d.name): die(f"{d}: bad name")
+        manifest = []
+        for f in sorted(x for x in d.rglob("*") if x.is_file()):
+            uri, data = f"skill://{d.name}/{f.relative_to(d).as_posix()}", f.read_bytes()
+            manifest.append({"uri": uri, "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "size": len(data)})
+            resource(uri, f.name, MIME.get(f.suffix, "text/plain"), STATIC, data)
+        entry = {"uri": f"skill://{d.name}/SKILL.md", "frontmatter": frontmatter(d / "SKILL.md"), "resources": manifest}
+        skills.append(entry)
+        add("t_skills", J(entry["uri"]), STATIC, J({**CACHE, "skill": entry}).encode())
+
+    info = {"name": "mcpc", "version": "1", **meta(src / "server.json")}
+    caps = {k: {"listChanged": True} for k in ("tools", "prompts", "resources")}
+    modern = {**caps, "extensions": {"io.modelcontextprotocol/skills": {}}}
+    for method, result in {
+        "initialize": {"protocolVersion": "2025-11-25", "capabilities": caps, "serverInfo": info},
+        "server/discover": {**CACHE, "supportedVersions": ["2026-07-28"], "capabilities": modern,
+                            "_meta": {"io.modelcontextprotocol/serverInfo": info}},
+        "ping": {},
+        "tools/list": {**CACHE, "tools": tools},
+        "resources/list": {**CACHE, "resources": resources},
+        "resources/templates/list": {**CACHE, "resourceTemplates": []},
+        "prompts/list": {**CACHE, "prompts": prompts},
+        "skills/list": {**CACHE, "skills": skills},
+    }.items():
+        add("statics", J(method), STATIC, J(result).encode())
+    return tables, f"{len(tools)} tools, {len(resources)} resources, {len(prompts)} prompts, {len(skills)} skills"
+
+def emit(tables, tmp):
+    out, n = [], 0
+    def blob(data, section):
+        nonlocal n
+        n += 1
+        (tmp / f"{n}.dat").write_bytes(data)
+        out.append(f'section {section}\nb{n}: incbin "{tmp}/{n}.dat"\nb{n}_n equ $-b{n}')
+        return f"b{n}, b{n}_n"
+    for name, table in tables.items():
+        rows = []
+        for key, (kind, a, b) in table.items():
+            k = blob(key.encode(), ".rodata")
+            rows.append(f"  dq {k}, {kind}, {blob(a, '.text' if kind == CODE else '.rodata')}, {blob(b, '.rodata')}")
+        out += ["section .rodata", "align 8", f"{name}:", *rows, "  dq 0"]
+    (tmp / "data.inc").write_text("\n".join(out) + "\n")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("manifest", nargs="?", default="manifest")
+    ap.add_argument("-o", default="server", help="output binary")
+    a = ap.parse_args()
+    src, dest = pathlib.Path(a.manifest), pathlib.Path(a.o).resolve()
+    if not src.is_dir(): die(f"no such folder: {src}")
+    if not dest.parent.is_dir(): die(f"output directory does not exist: {dest.parent}")
+    for tool in ("nasm", "ld"):
+        if not shutil.which(tool): die(f"{tool} not found")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = pathlib.Path(t)
+        tables, summary = compile_(src, tmp)
+        emit(tables, tmp)
+        subprocess.run(["nasm", "-felf64", f"-I{tmp}/", HERE / "core.asm", "-o", tmp / "o"], check=True)
+        new = dest.with_name(dest.name + ".new")
+        subprocess.run(["ld", "-s", "-z", "noseparate-code", tmp / "o", "-o", new], check=True)
+        new.replace(dest)  # atomic: a running server sees it and reloads
+    print(f"{dest.name}: {summary}, {dest.stat().st_size} bytes")
+
+if __name__ == "__main__":
+    main()

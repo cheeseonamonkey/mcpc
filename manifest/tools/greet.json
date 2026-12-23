@@ -1,0 +1,1 @@
+{"description":"Greet someone","inputSchema":{"type":"object","properties":{"who":{"type":"string"}}}}

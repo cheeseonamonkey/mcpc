@@ -1,0 +1,8 @@
+# write(1, "ok\n", 3); return 0
+b8 01 00 00 00        # mov eax,1
+bf 01 00 00 00        # mov edi,1
+48 8d 35 0a 00 00 00  # lea rsi,[rip+10]
+ba 03 00 00 00        # mov edx,3
+0f 05                 # syscall
+31 c0 c3              # xor eax,eax; ret
+6f 6b 0a              # "ok\n"
